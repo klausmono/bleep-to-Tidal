@@ -6,7 +6,7 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 import tidalapi
 
-BLEEP_URL = "https://bleep.com/stream/new-releases"
+BLEEP_URL = "https://bleep.com/weekly-roundup"
 SESSION_FILE = "tidal_session.json"
 
 EXCLUDED_GENRES = {
@@ -66,8 +66,17 @@ def get_page_html(page, retries=4):
             page.wait_for_timeout(3000)
 
 
+def is_preorder(soup):
+    # Prüft Buttons, Badges und Labels auf "Pre-order" / "Preorder"
+    for el in soup.find_all(["button", "a", "span"]):
+        text = el.get_text(" ", strip=True)
+        if len(text) < 40 and re.search(r"\bpre-?order\b", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def fetch_bleep_releases():
-    print(f"Lade Bleep Neuheiten mit Browser von {BLEEP_URL} ...")
+    print(f"Lade Bleep Weekly Roundup von {BLEEP_URL} ...")
     filtered_releases = []
 
     with sync_playwright() as p:
@@ -98,9 +107,9 @@ def fetch_bleep_releases():
                     release_urls.append(full_url)
 
         print(f"Seitentitel: {page.title()}")
-        print(f"{len(release_urls)} Releases auf der Übersichtsseite gefunden.")
+        print(f"{len(release_urls)} Releases auf der Weekly-Roundup-Seite gefunden.")
 
-        for url in release_urls[:40]:
+        for url in release_urls[:50]:
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 sub_html = get_page_html(page, retries=2)
@@ -116,11 +125,18 @@ def fetch_bleep_releases():
                 artist = artist_tag.get_text(strip=True)
                 combined_text = f"{artist} {title}".lower()
 
+                # 1. Ausschluss: Pre-orders
+                if is_preorder(sub_soup):
+                    print(f"Übersprungen (Pre-order): {artist} - {title}")
+                    continue
+
+                # 2. Ausschluss: Reissues / Anniversary / Remaster
                 if any(kw in combined_text for kw in EXCLUDED_KEYWORDS):
                     print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
                     continue
 
-                genre_links = sub_soup.find_all("a", href=re.compile(r"/genre/|/stream/"))
+                # 3. Ausschluss: Unerwünschte Genres
+                genre_links = sub_soup.find_all("a", href=re.compile(r"/genre/|/stream/|/tag/"))
                 genres = {g.get_text(strip=True).lower() for g in genre_links}
                 if any(excl in g for g in genres for excl in EXCLUDED_GENRES):
                     print(f"Übersprungen (Genre): {artist} - {title} {genres}")
@@ -149,7 +165,7 @@ def main():
     playlist_name = f"Bleep Weekly {today}"
     playlist = session.user.create_playlist(
         playlist_name,
-        "Automatisch erstellt aus den wöchentlichen Bleep.com Neuheiten."
+        "Automatisch erstellt aus dem Bleep.com Weekly Roundup."
     )
     print(f"\nNeue TIDAL-Playlist erstellt: {playlist_name}")
 
