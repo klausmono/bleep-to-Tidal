@@ -2,6 +2,7 @@ import json
 import os
 import re
 from datetime import datetime
+from difflib import SequenceMatcher
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 import tidalapi
@@ -67,7 +68,6 @@ def get_page_html(page, retries=4):
 
 
 def clean_text(text):
-    # Entfernt ". Bleep.", "| Bleep", "- Bleep" am Ende
     text = re.sub(r"[\.\|\-–]?\s*Bleep\.?\s*$", "", text, flags=re.IGNORECASE)
     return text.strip(" .|-–")
 
@@ -110,12 +110,21 @@ def normalize(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
+def clean_album_title(title):
+    # Entfernt Zusätze wie "LP", "EP" am Wortende für saubereren Vergleich
+    cleaned = re.sub(r"\b(lp|ep)\b", "", title, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def artist_matches(bleep_artist, tidal_album):
-    if "various" in bleep_artist.lower():
-        return True
-    tidal_artists = [tidal_album.artist.name]
+    tidal_artists = []
+    if tidal_album.artist and tidal_album.artist.name:
+        tidal_artists.append(tidal_album.artist.name)
     if hasattr(tidal_album, "artists") and tidal_album.artists:
         tidal_artists.extend(a.name for a in tidal_album.artists if a.name)
+
+    if "various" in bleep_artist.lower():
+        return any("various" in ta.lower() for ta in tidal_artists)
 
     norm_bleep = normalize(bleep_artist)
     for ta in tidal_artists:
@@ -125,20 +134,45 @@ def artist_matches(bleep_artist, tidal_album):
     return False
 
 
+def title_matches(bleep_title, tidal_title):
+    norm_bleep = normalize(clean_album_title(bleep_title))
+    norm_tidal = normalize(clean_album_title(tidal_title))
+
+    if not norm_bleep or not norm_tidal:
+        return False
+
+    if norm_bleep == norm_tidal:
+        return True
+
+    # Teilübereinstimmung nur bei längeren Titeln erlauben (z. B. Untertitel)
+    shorter = min(len(norm_bleep), len(norm_tidal))
+    if shorter >= 6 and (norm_bleep in norm_tidal or norm_tidal in norm_bleep):
+        return True
+
+    # Ähnlichkeitsprüfung für kleine Schreibabweichungen
+    ratio = SequenceMatcher(None, norm_bleep, norm_tidal).ratio()
+    return ratio >= 0.78
+
+
 def find_album_on_tidal(session, artist, title):
-    # Suchvarianten: erst exakt, dann ohne "LP" / "EP" am Ende
-    clean_title = re.sub(r"\b(LP|EP)\b", "", title, flags=re.IGNORECASE).strip()
-    queries = [f"{artist} {title}"]
-    if clean_title and clean_title != title:
-        queries.append(f"{artist} {clean_title}")
+    clean_title = clean_album_title(title)
+    queries = []
+
     if "various" in artist.lower():
-        queries.append(title)
+        queries.append(clean_title)
+        if clean_title != title:
+            queries.append(title)
+        queries.append(f"{artist} {clean_title}")
+    else:
+        queries.append(f"{artist} {clean_title}")
+        if clean_title != title:
+            queries.append(f"{artist} {title}")
 
     for query in queries:
-        results = session.search(query, models=[tidalapi.album.Album], limit=5)
+        results = session.search(query, models=[tidalapi.album.Album], limit=10)
         albums = results.get("albums", [])
         for album in albums:
-            if artist_matches(artist, album):
+            if artist_matches(artist, album) and title_matches(title, album.name):
                 return album
     return None
 
@@ -197,7 +231,7 @@ def fetch_bleep_releases():
                     print(f"Übersprungen (Pre-order): {artist} - {title}")
                     continue
 
-                # 2. Ausschluss: Reissues / Anniversary / Remaster (nur ganze Wörter)
+                # 2. Ausschluss: Reissues / Anniversary / Remaster
                 if any(re.search(rf"\b{re.escape(kw)}\b", combined_text) for kw in EXCLUDED_KEYWORDS):
                     print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
                     continue
