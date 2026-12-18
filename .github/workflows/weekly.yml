@@ -2,9 +2,8 @@ name: Bleep Weekly to TIDAL
 
 on:
   schedule:
-    # Jeden Freitag um 15:00 UTC (= 16:00 Uhr Winterzeit / 17:00 Uhr Sommerzeit)
     - cron: '0 15 * * 5'
-  workflow_dispatch: # Erlaubt den einmaligen manuellen Start für den Login
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -21,7 +20,7 @@ jobs:
         with:
           python-version: '3.11'
 
-- name: Bibliotheken installieren
+      - name: Bibliotheken installieren
         run: pip install -r requirements.txt playwright && playwright install chromium
 
       - name: Bleep zu TIDAL ausführen
