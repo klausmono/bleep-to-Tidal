@@ -9,6 +9,7 @@ import tidalapi
 
 BLEEP_URL = "https://bleep.com/weekly-roundup"
 SESSION_FILE = "tidal_session.json"
+MAX_ALBUM_AGE_DAYS = 90
 
 EXCLUDED_GENRES = {
     "alternative", "indie", "post-rock", "post rock",
@@ -111,9 +112,31 @@ def normalize(text):
 
 
 def clean_album_title(title):
-    # Entfernt Zusätze wie "LP", "EP" am Wortende für saubereren Vergleich
     cleaned = re.sub(r"\b(lp|ep)\b", "", title, flags=re.IGNORECASE)
     return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def numbers_match(bleep_title, tidal_title):
+    bleep_nums = re.findall(r"\d+", bleep_title)
+    if not bleep_nums:
+        return True
+    tidal_nums = re.findall(r"\d+", tidal_title)
+    return all(n in tidal_nums for n in bleep_nums)
+
+
+def is_recent_release(tidal_album, max_age_days=MAX_ALBUM_AGE_DAYS):
+    rel_date = getattr(tidal_album, "release_date", None) or getattr(tidal_album, "tidal_release_date", None)
+    if not rel_date:
+        return True
+    if isinstance(rel_date, str):
+        try:
+            rel_date = datetime.fromisoformat(rel_date.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    if hasattr(rel_date, "tzinfo") and rel_date.tzinfo is not None:
+        rel_date = rel_date.replace(tzinfo=None)
+    age_days = (datetime.now() - rel_date).days
+    return age_days <= max_age_days
 
 
 def artist_matches(bleep_artist, tidal_album):
@@ -135,6 +158,9 @@ def artist_matches(bleep_artist, tidal_album):
 
 
 def title_matches(bleep_title, tidal_title):
+    if not numbers_match(bleep_title, tidal_title):
+        return False
+
     norm_bleep = normalize(clean_album_title(bleep_title))
     norm_tidal = normalize(clean_album_title(tidal_title))
 
@@ -144,12 +170,10 @@ def title_matches(bleep_title, tidal_title):
     if norm_bleep == norm_tidal:
         return True
 
-    # Teilübereinstimmung nur bei längeren Titeln erlauben (z. B. Untertitel)
     shorter = min(len(norm_bleep), len(norm_tidal))
     if shorter >= 6 and (norm_bleep in norm_tidal or norm_tidal in norm_bleep):
         return True
 
-    # Ähnlichkeitsprüfung für kleine Schreibabweichungen
     ratio = SequenceMatcher(None, norm_bleep, norm_tidal).ratio()
     return ratio >= 0.78
 
@@ -172,7 +196,11 @@ def find_album_on_tidal(session, artist, title):
         results = session.search(query, models=[tidalapi.album.Album], limit=10)
         albums = results.get("albums", [])
         for album in albums:
-            if artist_matches(artist, album) and title_matches(title, album.name):
+            if (
+                artist_matches(artist, album)
+                and title_matches(title, album.name)
+                and is_recent_release(album)
+            ):
                 return album
     return None
 
