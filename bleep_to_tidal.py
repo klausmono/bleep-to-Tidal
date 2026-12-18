@@ -58,7 +58,7 @@ def get_page_html(page, retries=4):
     for attempt in range(retries):
         try:
             page.wait_for_load_state("load", timeout=15000)
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1500)
             return page.content()
         except Exception as e:
             if attempt == retries - 1:
@@ -66,13 +66,44 @@ def get_page_html(page, retries=4):
             page.wait_for_timeout(3000)
 
 
+def extract_artist_and_title(soup):
+    # 1. Beste Quelle: og:title Meta-Tag (bei Bleep meist "Artist - Albumtitel")
+    og_title = soup.find("meta", property="og:title")
+    if og_title and og_title.get("content"):
+        raw = og_title["content"].strip()
+        raw = re.sub(r"\s*[\|\-–]\s*Bleep.*$", "", raw, flags=re.IGNORECASE).strip()
+        if " - " in raw:
+            artist, title = raw.split(" - ", 1)
+            return artist.strip(), title.strip()
+
+    # 2. Fallback: Artist-Link + Überschrift (aber nicht das "Bleep"-Logo)
+    artist_tag = soup.find("a", href=re.compile(r"/artist/"))
+    artist = artist_tag.get_text(strip=True) if artist_tag else ""
+
+    title = ""
+    for tag in soup.find_all(["h1", "h2"]):
+        txt = tag.get_text(strip=True)
+        if txt and txt.lower() != "bleep" and txt.lower() != artist.lower():
+            title = txt
+            break
+
+    return artist, title
+
+
 def is_preorder(soup):
-    # Prüft Buttons, Badges und Labels auf "Pre-order" / "Preorder"
-    for el in soup.find_all(["button", "a", "span"]):
-        text = el.get_text(" ", strip=True)
-        if len(text) < 40 and re.search(r"\bpre-?order\b", text, re.IGNORECASE):
-            return True
-    return False
+    # Kopfbereich, Navigation und Fußzeile entfernen, damit Menüpunkte nicht mitzählen
+    main = soup.find("main") or soup
+    buttons = main.find_all("button")
+    button_texts = [b.get_text(" ", strip=True).lower() for b in buttons]
+
+    has_preorder_btn = any("pre-order" in t or "preorder" in t for t in button_texts)
+    has_buy_btn = any(
+        ("add to cart" in t or "buy" in t) and "pre-order" not in t and "preorder" not in t
+        for t in button_texts
+    )
+
+    # Nur als Pre-order werten, wenn es Pre-order-Buttons gibt, aber noch nichts regulär kaufbar ist
+    return has_preorder_btn and not has_buy_btn
 
 
 def fetch_bleep_releases():
@@ -92,6 +123,11 @@ def fetch_bleep_releases():
         except Exception:
             pass
 
+        # Mehrfach nach unten scrollen, damit alle Releases nachgeladen werden
+        for _ in range(8):
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(1500)
+
         html = get_page_html(page)
         soup = BeautifulSoup(html, "html.parser")
 
@@ -106,23 +142,18 @@ def fetch_bleep_releases():
                 if full_url not in release_urls:
                     release_urls.append(full_url)
 
-        print(f"Seitentitel: {page.title()}")
         print(f"{len(release_urls)} Releases auf der Weekly-Roundup-Seite gefunden.")
 
-        for url in release_urls[:50]:
+        for url in release_urls[:60]:
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 sub_html = get_page_html(page, retries=2)
                 sub_soup = BeautifulSoup(sub_html, "html.parser")
 
-                title_tag = sub_soup.find("h1")
-                artist_tag = sub_soup.find("a", href=re.compile(r"/artist/"))
-
-                if not title_tag or not artist_tag:
+                artist, title = extract_artist_and_title(sub_soup)
+                if not artist or not title:
                     continue
 
-                title = title_tag.get_text(strip=True)
-                artist = artist_tag.get_text(strip=True)
                 combined_text = f"{artist} {title}".lower()
 
                 # 1. Ausschluss: Pre-orders
@@ -135,8 +166,9 @@ def fetch_bleep_releases():
                     print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
                     continue
 
-                # 3. Ausschluss: Unerwünschte Genres
-                genre_links = sub_soup.find_all("a", href=re.compile(r"/genre/|/stream/|/tag/"))
+                # 3. Ausschluss: Unerwünschte Genres (nur im Hauptbereich suchen)
+                main_area = sub_soup.find("main") or sub_soup
+                genre_links = main_area.find_all("a", href=re.compile(r"/genre/|/stream/|/tag/"))
                 genres = {g.get_text(strip=True).lower() for g in genre_links}
                 if any(excl in g for g in genres for excl in EXCLUDED_GENRES):
                     print(f"Übersprungen (Genre): {artist} - {title} {genres}")
