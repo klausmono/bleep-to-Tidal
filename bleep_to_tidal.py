@@ -54,6 +54,18 @@ def save_tidal_session(session):
         json.dump(data, f, indent=2)
 
 
+def get_page_html(page, retries=4):
+    for attempt in range(retries):
+        try:
+            page.wait_for_load_state("load", timeout=15000)
+            page.wait_for_timeout(2000)
+            return page.content()
+        except Exception as e:
+            if attempt == retries - 1:
+                raise e
+            page.wait_for_timeout(3000)
+
+
 def fetch_bleep_releases():
     print(f"Lade Bleep Neuheiten mit Browser von {BLEEP_URL} ...")
     filtered_releases = []
@@ -65,9 +77,13 @@ def fetch_bleep_releases():
         )
         page = context.new_page()
         page.goto(BLEEP_URL, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(4000)
 
-        html = page.content()
+        try:
+            page.wait_for_selector("a[href*='/release/']", timeout=15000)
+        except Exception:
+            pass
+
+        html = get_page_html(page)
         soup = BeautifulSoup(html, "html.parser")
 
         release_urls = []
@@ -87,8 +103,8 @@ def fetch_bleep_releases():
         for url in release_urls[:40]:
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_timeout(800)
-                sub_soup = BeautifulSoup(page.content(), "html.parser")
+                sub_html = get_page_html(page, retries=2)
+                sub_soup = BeautifulSoup(sub_html, "html.parser")
 
                 title_tag = sub_soup.find("h1")
                 artist_tag = sub_soup.find("a", href=re.compile(r"/artist/"))
