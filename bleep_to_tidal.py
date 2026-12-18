@@ -66,23 +66,26 @@ def get_page_html(page, retries=4):
             page.wait_for_timeout(3000)
 
 
+def clean_text(text):
+    # Entfernt ". Bleep.", "| Bleep", "- Bleep" am Ende
+    text = re.sub(r"[\.\|\-–]?\s*Bleep\.?\s*$", "", text, flags=re.IGNORECASE)
+    return text.strip(" .|-–")
+
+
 def extract_artist_and_title(soup):
-    # 1. Beste Quelle: og:title Meta-Tag (bei Bleep meist "Artist - Albumtitel")
     og_title = soup.find("meta", property="og:title")
     if og_title and og_title.get("content"):
-        raw = og_title["content"].strip()
-        raw = re.sub(r"\s*[\|\-–]\s*Bleep.*$", "", raw, flags=re.IGNORECASE).strip()
+        raw = clean_text(og_title["content"])
         if " - " in raw:
             artist, title = raw.split(" - ", 1)
-            return artist.strip(), title.strip()
+            return clean_text(artist), clean_text(title)
 
-    # 2. Fallback: Artist-Link + Überschrift (aber nicht das "Bleep"-Logo)
     artist_tag = soup.find("a", href=re.compile(r"/artist/"))
-    artist = artist_tag.get_text(strip=True) if artist_tag else ""
+    artist = clean_text(artist_tag.get_text(strip=True)) if artist_tag else ""
 
     title = ""
     for tag in soup.find_all(["h1", "h2"]):
-        txt = tag.get_text(strip=True)
+        txt = clean_text(tag.get_text(strip=True))
         if txt and txt.lower() != "bleep" and txt.lower() != artist.lower():
             title = txt
             break
@@ -91,7 +94,6 @@ def extract_artist_and_title(soup):
 
 
 def is_preorder(soup):
-    # Kopfbereich, Navigation und Fußzeile entfernen, damit Menüpunkte nicht mitzählen
     main = soup.find("main") or soup
     buttons = main.find_all("button")
     button_texts = [b.get_text(" ", strip=True).lower() for b in buttons]
@@ -101,9 +103,44 @@ def is_preorder(soup):
         ("add to cart" in t or "buy" in t) and "pre-order" not in t and "preorder" not in t
         for t in button_texts
     )
-
-    # Nur als Pre-order werten, wenn es Pre-order-Buttons gibt, aber noch nichts regulär kaufbar ist
     return has_preorder_btn and not has_buy_btn
+
+
+def normalize(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def artist_matches(bleep_artist, tidal_album):
+    if "various" in bleep_artist.lower():
+        return True
+    tidal_artists = [tidal_album.artist.name]
+    if hasattr(tidal_album, "artists") and tidal_album.artists:
+        tidal_artists.extend(a.name for a in tidal_album.artists if a.name)
+
+    norm_bleep = normalize(bleep_artist)
+    for ta in tidal_artists:
+        norm_ta = normalize(ta)
+        if norm_ta and (norm_ta in norm_bleep or norm_bleep in norm_ta):
+            return True
+    return False
+
+
+def find_album_on_tidal(session, artist, title):
+    # Suchvarianten: erst exakt, dann ohne "LP" / "EP" am Ende
+    clean_title = re.sub(r"\b(LP|EP)\b", "", title, flags=re.IGNORECASE).strip()
+    queries = [f"{artist} {title}"]
+    if clean_title and clean_title != title:
+        queries.append(f"{artist} {clean_title}")
+    if "various" in artist.lower():
+        queries.append(title)
+
+    for query in queries:
+        results = session.search(query, models=[tidalapi.album.Album], limit=5)
+        albums = results.get("albums", [])
+        for album in albums:
+            if artist_matches(artist, album):
+                return album
+    return None
 
 
 def fetch_bleep_releases():
@@ -123,7 +160,6 @@ def fetch_bleep_releases():
         except Exception:
             pass
 
-        # Mehrfach nach unten scrollen, damit alle Releases nachgeladen werden
         for _ in range(8):
             page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             page.wait_for_timeout(1500)
@@ -161,12 +197,12 @@ def fetch_bleep_releases():
                     print(f"Übersprungen (Pre-order): {artist} - {title}")
                     continue
 
-                # 2. Ausschluss: Reissues / Anniversary / Remaster
-                if any(kw in combined_text for kw in EXCLUDED_KEYWORDS):
+                # 2. Ausschluss: Reissues / Anniversary / Remaster (nur ganze Wörter)
+                if any(re.search(rf"\b{re.escape(kw)}\b", combined_text) for kw in EXCLUDED_KEYWORDS):
                     print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
                     continue
 
-                # 3. Ausschluss: Unerwünschte Genres (nur im Hauptbereich suchen)
+                # 3. Ausschluss: Unerwünschte Genres
                 main_area = sub_soup.find("main") or sub_soup
                 genre_links = main_area.find_all("a", href=re.compile(r"/genre/|/stream/|/tag/"))
                 genres = {g.get_text(strip=True).lower() for g in genre_links}
@@ -203,12 +239,9 @@ def main():
 
     track_ids = []
     for artist, title in releases:
-        query = f"{artist} {title}"
         try:
-            results = session.search(query, models=[tidalapi.album.Album], limit=3)
-            albums = results.get("albums", [])
-            if albums:
-                album = albums[0]
+            album = find_album_on_tidal(session, artist, title)
+            if album:
                 tracks = album.tracks()
                 for t in tracks:
                     if t.id not in track_ids:
@@ -217,7 +250,7 @@ def main():
             else:
                 print(f"Nicht auf TIDAL gefunden: {artist} - {title}")
         except Exception as e:
-            print(f"TIDAL-Suchfehler bei '{query}': {e}")
+            print(f"TIDAL-Suchfehler bei '{artist} - {title}': {e}")
 
     for i in range(0, len(track_ids), 50):
         playlist.add(track_ids[i:i + 50])
