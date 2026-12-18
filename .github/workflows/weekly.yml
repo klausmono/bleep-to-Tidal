@@ -21,8 +21,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Bibliotheken installieren
-        run: pip install -r requirements.txt
+- name: Bibliotheken installieren
+        run: pip install -r requirements.txt playwright && playwright install chromium
 
       - name: Bleep zu TIDAL ausführen
         run: python -u bleep_to_tidal.py
