@@ -1,10 +1,9 @@
 import json
 import os
 import re
-import time
 from datetime import datetime
-import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 import tidalapi
 
 BLEEP_URL = "https://bleep.com/stream/new-releases"
@@ -19,10 +18,6 @@ EXCLUDED_KEYWORDS = [
     "reissue", "re-issue", "anniversary", "remaster",
     "remastered", "repress", "deluxe edition", "expanded edition"
 ]
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-}
 
 
 def get_tidal_session():
@@ -42,7 +37,6 @@ def get_tidal_session():
             return session
 
     print("\n=== EINMALIGER TIDAL-LOGIN ERFORDERLICH ===")
-    print("Bitte öffne den folgenden Link im Browser und bestätige den Zugang:\n")
     session.login_oauth_simple()
     save_tidal_session(session)
     print("TIDAL-Login erfolgreich gespeichert!")
@@ -61,56 +55,68 @@ def save_tidal_session(session):
 
 
 def fetch_bleep_releases():
-    print(f"Lade Bleep Neuheiten von {BLEEP_URL} ...")
-    resp = requests.get(BLEEP_URL, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
-
-    release_urls = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if re.match(r"^/release/\d+", href):
-            full_url = "https://bleep.com" + href.split("?")[0]
-            if full_url not in release_urls:
-                release_urls.append(full_url)
-
-    print(f"{len(release_urls)} Releases auf der Übersichtsseite gefunden.")
+    print(f"Lade Bleep Neuheiten mit Browser von {BLEEP_URL} ...")
     filtered_releases = []
 
-    for url in release_urls[:40]:
-        try:
-            time.sleep(0.5)
-            r = requests.get(url, headers=HEADERS, timeout=20)
-            r.raise_for_status()
-            page = BeautifulSoup(r.text, "html.parser")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+        page = context.new_page()
+        page.goto(BLEEP_URL, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(4000)
 
-            title_tag = page.find("h1")
-            artist_tag = page.find("a", href=re.compile(r"^/artist/"))
+        html = page.content()
+        soup = BeautifulSoup(html, "html.parser")
 
-            if not title_tag or not artist_tag:
-                continue
+        release_urls = []
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            if "/release/" in href:
+                if href.startswith("http"):
+                    full_url = href.split("?")[0]
+                else:
+                    full_url = "https://bleep.com" + (href if href.startswith("/") else "/" + href).split("?")[0]
+                if full_url not in release_urls:
+                    release_urls.append(full_url)
 
-            title = title_tag.get_text(strip=True)
-            artist = artist_tag.get_text(strip=True)
-            combined_text = f"{artist} {title}".lower()
+        print(f"Seitentitel: {page.title()}")
+        print(f"{len(release_urls)} Releases auf der Übersichtsseite gefunden.")
 
-            # 1. Ausschluss: Reissues / Anniversary / Remaster
-            if any(kw in combined_text for kw in EXCLUDED_KEYWORDS):
-                print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
-                continue
+        for url in release_urls[:40]:
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(800)
+                sub_soup = BeautifulSoup(page.content(), "html.parser")
 
-            # 2. Ausschluss: Unerwünschte Genres
-            genre_links = page.find_all("a", href=re.compile(r"/genre/|/stream/"))
-            genres = {g.get_text(strip=True).lower() for g in genre_links}
-            if any(excl in g for g in genres for excl in EXCLUDED_GENRES):
-                print(f"Übersprungen (Genre): {artist} - {title} {genres}")
-                continue
+                title_tag = sub_soup.find("h1")
+                artist_tag = sub_soup.find("a", href=re.compile(r"/artist/"))
 
-            filtered_releases.append((artist, title))
-            print(f"Übernommen: {artist} - {title}")
+                if not title_tag or not artist_tag:
+                    continue
 
-        except Exception as e:
-            print(f"Fehler bei {url}: {e}")
+                title = title_tag.get_text(strip=True)
+                artist = artist_tag.get_text(strip=True)
+                combined_text = f"{artist} {title}".lower()
+
+                if any(kw in combined_text for kw in EXCLUDED_KEYWORDS):
+                    print(f"Übersprungen (Sonderedition/Reissue): {artist} - {title}")
+                    continue
+
+                genre_links = sub_soup.find_all("a", href=re.compile(r"/genre/|/stream/"))
+                genres = {g.get_text(strip=True).lower() for g in genre_links}
+                if any(excl in g for g in genres for excl in EXCLUDED_GENRES):
+                    print(f"Übersprungen (Genre): {artist} - {title} {genres}")
+                    continue
+
+                filtered_releases.append((artist, title))
+                print(f"Übernommen: {artist} - {title}")
+
+            except Exception as e:
+                print(f"Fehler bei {url}: {e}")
+
+        browser.close()
 
     return filtered_releases
 
@@ -149,7 +155,6 @@ def main():
         except Exception as e:
             print(f"TIDAL-Suchfehler bei '{query}': {e}")
 
-    # Tracks in 50er-Blöcken zur Playlist hinzufügen
     for i in range(0, len(track_ids), 50):
         playlist.add(track_ids[i:i + 50])
 
